@@ -335,9 +335,16 @@ def get_store():
     return LocalStore()
 
 
+def using_firestore():
+    """Streamlit은 화면이 바뀔 때마다 코드를 다시 실행해 클래스를 새로 만듭니다.
+    보관(cache)된 저장소 객체는 처음 실행 때의 클래스로 만들어졌으므로 isinstance로 비교하면 틀립니다.
+    그래서 Firestore 연결 객체(db)가 있는지로 판별합니다."""
+    return getattr(store, "db", None) is not None
+
+
 def test_store_connection():
     """실제로 쓰고, 읽고, 지워 보는 연결 시험. 반환값: (성공 여부, 메시지)"""
-    if not isinstance(store, FirestoreStore):
+    if not using_firestore():
         return False, "Firebase 설정이 없어 서버 파일에 저장 중입니다."
     try:
         ref = store.db.collection("_connection_test").document("ping")
@@ -995,7 +1002,7 @@ show_backup_section()
 with st.expander(f"💾 저장 위치: {store.name}"):
     if st.session_state.get("store_error"):
         st.error(st.session_state["store_error"])
-    if isinstance(store, FirestoreStore):
+    if using_firestore():
         st.caption(f"Firebase 프로젝트: {store.db.project}")
     else:
         st.caption("Firebase 설정이 없으면 서버 파일에 저장합니다. Streamlit Cloud에서는 앱이 다시 시작될 때 지워질 수 있으니 Firebase 설정을 권장합니다.")
