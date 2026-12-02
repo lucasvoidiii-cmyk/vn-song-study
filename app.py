@@ -905,6 +905,14 @@ else:
     st.caption(f"아직 분석한 {LANGS[lang]['ui']} 노래가 없습니다.")
 
 # ③ 새 노래 분석
+def switch_to_manual(video_id):
+    """자막을 못 가져온 영상의 링크·제목을 가사 붙여넣기 칸으로 옮깁니다. (버튼 콜백이라 위젯 값 변경 가능)"""
+    st.session_state.input_mode = "✍️ 가사 붙여넣기"
+    st.session_state.manual_video_url = to_watch_url(video_id)
+    st.session_state.manual_title = get_video_title(video_id) or ""
+    st.session_state.came_from_youtube = True
+
+
 has_song = bool(st.session_state.get("current_song"))
 with st.expander(f"➕ 새 {LANGS[lang]['ui']} 노래 분석하기", expanded=not has_song):
     mode = st.radio("입력 방식", ["📺 유튜브 링크", "✍️ 가사 붙여넣기"], horizontal=True,
@@ -912,7 +920,7 @@ with st.expander(f"➕ 새 {LANGS[lang]['ui']} 노래 분석하기", expanded=no
     reanalyze = False
 
     if mode == "📺 유튜브 링크":
-        youtube_url = st.text_input("유튜브 링크", placeholder="https://youtu.be/...")
+        youtube_url = st.text_input("유튜브 링크", placeholder="https://youtu.be/...", key="yt_url")
         st.caption("유튜브 앱에서 [공유] → [링크 복사] 후 붙여넣으세요.")
         video_id = extract_video_id(youtube_url) if youtube_url else None
         if video_id and store.load_song(video_id):
@@ -932,8 +940,10 @@ with st.expander(f"➕ 새 {LANGS[lang]['ui']} 노래 분석하기", expanded=no
                 with st.spinner("1/2 유튜브 자막을 가져오는 중..."):
                     transcript_text, lang_code, err_msg = get_transcript(video_id, lang)
                 if not transcript_text:
-                    st.error("자막을 가져오지 못했습니다. [✍️ 가사 붙여넣기]로 가사를 넣어 주세요.")
+                    st.error("자막을 가져오지 못했습니다. 가사를 붙여넣으면 같은 영상을 들으면서 분석할 수 있습니다.")
                     st.caption(f"상세: {err_msg}")
+                    st.button("✍️ 이 영상으로 가사 붙여넣기 (링크·제목 자동 입력)", width="stretch",
+                              on_click=switch_to_manual, args=(video_id,), key="to_manual")
                 else:
                     if not any(lang_code.startswith(s.split("-")[0]) for s in LANGS[lang]["subs"]):
                         st.warning(f"{LANGS[lang]['name']} 자막이 없어 '{lang_code}' 자막으로 분석합니다. "
@@ -950,8 +960,11 @@ with st.expander(f"➕ 새 {LANGS[lang]['ui']} 노래 분석하기", expanded=no
                             st.error(f"분석 중 오류가 발생했습니다: {e}")
 
     else:
-        song_title = st.text_input("노래 제목 (선택)", placeholder="예: 노래 제목 - 가수")
-        optional_video_url = st.text_input("함께 들을 유튜브 링크 (선택)", placeholder="https://youtu.be/...")
+        song_title = st.text_input("노래 제목 (선택)", placeholder="예: 노래 제목 - 가수", key="manual_title")
+        optional_video_url = st.text_input("함께 들을 유튜브 링크 (선택)", placeholder="https://youtu.be/...",
+                                           key="manual_video_url")
+        if st.session_state.get("came_from_youtube"):
+            st.info("자막을 가져오지 못한 영상의 링크와 제목을 옮겨 두었습니다. 아래 칸에 가사만 붙여넣으세요.")
         manual_text = st.text_area(f"{LANGS[lang]['ui']} 가사", height=200,
                                    placeholder="예:\n" + LANGS[lang]["example"])
         manual_id = f"manual-{lang}-" + doc_id(normalize_word(manual_text)) if manual_text.strip() else None
