@@ -649,6 +649,30 @@ def run_analysis(song_id, title, text, source_info, video_url, lang):
     refresh_cache()
     st.session_state.current_song_id = song_id
     st.session_state.current_song = record
+    st.session_state.clear_inputs = True
+
+
+def rename_song(song_id, new_title):
+    """노래 제목을 바꾸고, 이 노래에서 등록된 단어들의 '처음 나온 노래' 표시도 함께 바꿉니다."""
+    record = store.load_song(song_id)
+    if not record:
+        return 0
+    old_title, lang = record.get("title"), lang_of(record)
+    record["title"] = new_title
+    for group in ("new_words", "known_words"):
+        for w in record.get(group, []):
+            if w.get("source") == old_title:
+                w["source"] = new_title
+    store.save_song(song_id, record)
+
+    words = store.load_words()
+    changed = {k: {**v, "source": new_title} for k, v in words.items()
+               if (v.get("lang") or "vi") == lang and v.get("source") == old_title}
+    if changed:
+        store.add_words(changed)          # 같은 키로 다시 저장하면 덮어씁니다
+    refresh_cache()
+    st.session_state.current_song = record
+    return len(changed)
 
 
 def open_saved_song(song_id):
@@ -881,6 +905,13 @@ if current and lang_of(current) != lang:          # 다른 언어를 고르면 �
     st.session_state.current_song = None
     st.session_state.current_song_id = None
 
+# 분석이 끝났거나 언어를 바꾸면 입력칸을 비웁니다 (이전 노래 제목이 다음 노래에 남지 않도록)
+INPUT_KEYS = ("yt_url", "manual_title", "manual_video_url", "manual_text", "came_from_youtube")
+if st.session_state.get("last_lang") != lang or st.session_state.pop("clear_inputs", False):
+    for k in INPUT_KEYS:
+        st.session_state.pop(k, None)
+st.session_state.last_lang = lang
+
 # ② 이 언어의 저장된 노래 다시 열기 (다시 분석하지 않으므로 비용이 들지 않습니다)
 try:
     songs = [s for s in cached_songs() if s.get("lang") == lang]
@@ -965,7 +996,7 @@ with st.expander(f"➕ 새 {LANGS[lang]['ui']} 노래 분석하기", expanded=no
                                            key="manual_video_url")
         if st.session_state.get("came_from_youtube"):
             st.info("자막을 가져오지 못한 영상의 링크와 제목을 옮겨 두었습니다. 아래 칸에 가사만 붙여넣으세요.")
-        manual_text = st.text_area(f"{LANGS[lang]['ui']} 가사", height=200,
+        manual_text = st.text_area(f"{LANGS[lang]['ui']} 가사", height=200, key="manual_text",
                                    placeholder="예:\n" + LANGS[lang]["example"])
         manual_id = f"manual-{lang}-" + doc_id(normalize_word(manual_text)) if manual_text.strip() else None
         if manual_id and store.load_song(manual_id):
@@ -998,6 +1029,16 @@ with st.expander(f"➕ 새 {LANGS[lang]['ui']} 노래 분석하기", expanded=no
 # ④ 선택한 노래 표시
 if st.session_state.get("current_song"):
     display_song(st.session_state.current_song)
+    with st.popover("✏️ 노래 제목 수정", width="stretch"):
+        new_title = st.text_input("새 제목", value=st.session_state.current_song.get("title", ""),
+                                  key=f"rename_{st.session_state.current_song_id}")
+        if st.button("제목 저장", key="rename_btn", width="stretch"):
+            if not new_title.strip():
+                st.warning("제목을 입력해 주세요.")
+            else:
+                n = rename_song(st.session_state.current_song_id, new_title.strip())
+                st.toast(f"제목을 바꿨습니다. 단어장의 '처음 나온 노래' {n}개도 함께 바꿨습니다.")
+                st.rerun()
     with st.popover("🗑️ 이 노래를 목록에서 삭제", width="stretch"):
         st.caption("노래 분석 결과만 삭제되고, 단어장의 단어는 그대로 남습니다.")
         if st.button("삭제 확인", key="del_song"):
