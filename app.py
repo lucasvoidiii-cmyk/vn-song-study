@@ -56,6 +56,8 @@ button[data-baseweb="tab"] {padding: 0.4rem 0.55rem; font-size: 0.95rem;}
 </style>
 """, unsafe_allow_html=True)
 
+APP_VERSION = "2026-12-04 v3"   # 앱을 고칠 때마다 바꿉니다. 화면 맨 아래에 표시됩니다.
+
 st.markdown('<div class="app-title">🎵 노래방 노래 학습기</div>', unsafe_allow_html=True)
 st.markdown('<div class="app-sub">노래를 들으며 가사·발음·해석·단어·문법을 한 번에</div>', unsafe_allow_html=True)
 
@@ -1140,3 +1142,5 @@ with st.expander(f"💾 저장 위치: {store.name}"):
     if st.button("🔌 Firebase 연결 시험", width="stretch"):
         ok, msg = test_store_connection()
         (st.success if ok else st.error)(msg)
+
+st.caption(f"앱 버전: {APP_VERSION}")
