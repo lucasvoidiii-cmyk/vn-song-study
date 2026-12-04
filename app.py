@@ -56,7 +56,43 @@ button[data-baseweb="tab"] {padding: 0.4rem 0.55rem; font-size: 0.95rem;}
 </style>
 """, unsafe_allow_html=True)
 
-APP_VERSION = "2026-12-04 v3"   # 앱을 고칠 때마다 바꿉니다. 화면 맨 아래에 표시됩니다.
+APP_VERSION = "2026-12-04 v4"   # 앱을 고칠 때마다 바꿉니다. 화면 맨 아래에 표시됩니다.
+
+
+# ─────────────────────────────────────────────
+# PC(데스크탑) 모드: 앱 창이 모두 닫히면 서버도 스스로 종료
+#   실행기(start_app.bat)가 KARAOKE_DESKTOP=1 을 넣어 줄 때만 동작합니다. (클라우드에서는 동작하지 않음)
+# ─────────────────────────────────────────────
+DESKTOP_IDLE_SECONDS = 15   # 열린 창이 하나도 없는 상태가 이 시간 이상 계속되면 종료 (새로고침 정도는 괜찮음)
+
+
+@st.cache_resource
+def start_desktop_watchdog():
+    import threading
+    import time
+    from streamlit.runtime import Runtime
+
+    def watch():
+        seen_window, idle = False, 0
+        while True:
+            time.sleep(3)
+            try:
+                open_windows = Runtime.instance()._session_mgr.num_active_sessions()
+            except Exception:
+                continue
+            if open_windows > 0:
+                seen_window, idle = True, 0
+            elif seen_window:
+                idle += 3
+                if idle >= DESKTOP_IDLE_SECONDS:
+                    os._exit(0)
+
+    threading.Thread(target=watch, daemon=True, name="desktop-watchdog").start()
+    return True
+
+
+if os.environ.get("KARAOKE_DESKTOP") == "1":
+    start_desktop_watchdog()
 
 st.markdown('<div class="app-title">🎵 노래방 노래 학습기</div>', unsafe_allow_html=True)
 st.markdown('<div class="app-sub">노래를 들으며 가사·발음·해석·단어·문법을 한 번에</div>', unsafe_allow_html=True)
