@@ -226,12 +226,15 @@ FS_TIMEOUT = 20   # Firebase 응답을 기다리는 최대 시간(초)
 class FirestoreStore:
     name = "Firebase (클라우드)"
 
-    def __init__(self, cred_dict):
+    def __init__(self, cred_dict, app_name="[DEFAULT]"):
         import firebase_admin
         from firebase_admin import credentials, firestore
-        if not firebase_admin._apps:
-            firebase_admin.initialize_app(credentials.Certificate(cred_dict))
-        self.db = firestore.client()
+        try:
+            app = firebase_admin.get_app(app_name)
+        except ValueError:
+            # 키가 바뀌면 새 이름으로 따로 연결합니다 (같은 이름으로는 두 번 초기화할 수 없음)
+            app = firebase_admin.initialize_app(credentials.Certificate(cred_dict), name=app_name)
+        self.db = firestore.client(app)
         self.vocab = self.db.collection("vocab")
         self.songs = self.db.collection("songs")
 
@@ -300,10 +303,21 @@ def firebase_credentials():
     반환값: (자격 정보 dict 또는 None, 오류 메시지 또는 None)"""
     raw = read_secret("FIREBASE_SERVICE_ACCOUNT")
     if raw:
-        try:
-            cred = json.loads(raw) if isinstance(raw, str) else dict(raw)
-        except json.JSONDecodeError as e:
-            return None, f"FIREBASE_SERVICE_ACCOUNT의 JSON 형식이 올바르지 않습니다: {e}"
+        if isinstance(raw, str):
+            text = raw.lstrip("\ufeff")                 # 메모장이 붙이는 보이지 않는 문자(BOM) 제거
+            start, end = text.find("{"), text.rfind("}")
+            if start == -1 or end < start or '"private_key"' not in text:   # 안내 문구만 남아 있는 경우 포함
+                preview = text.strip().splitlines()[0][:30] if text.strip() else "(비어 있음)"
+                return None, ("FIREBASE_SERVICE_ACCOUNT에 Firebase 키(JSON) 내용이 없습니다. "
+                              f"지금 들어 있는 값의 시작: '{preview}'. "
+                              "Firebase에서 받은 JSON 파일 내용 전체({ 부터 } 까지)를 붙여넣었는지 확인하세요.")
+            try:
+                cred = json.loads(text[start:end + 1])   # JSON 앞뒤에 다른 글자가 섞여 있어도 JSON 부분만 사용
+            except json.JSONDecodeError as e:
+                return None, (f"FIREBASE_SERVICE_ACCOUNT의 JSON 형식이 올바르지 않습니다 ({e}). "
+                              "JSON 파일 내용을 일부만 복사했거나, 붙여넣는 중에 글자가 바뀌었을 수 있습니다.")
+        else:
+            cred = dict(raw)
     else:
         try:
             table = st.secrets.get("firebase")
@@ -323,16 +337,16 @@ def firebase_credentials():
 
 
 @st.cache_resource
-def get_store():
-    cred, err = firebase_credentials()
-    if err:
-        st.session_state["store_error"] = err
-    if cred:
+def get_store(cred_json):
+    """저장소를 만듭니다. 설정(키)이 바뀌면 cred_json이 달라지므로 서버를 껐다 켜지 않아도 새로 만들어집니다.
+    반환값: (저장소, 오류 메시지 또는 None)"""
+    if cred_json:
         try:
-            return FirestoreStore(cred)
+            name = "fb-" + hashlib.sha1(cred_json.encode("utf-8")).hexdigest()[:12]
+            return FirestoreStore(json.loads(cred_json), app_name=name), None
         except Exception as e:
-            st.session_state["store_error"] = f"Firebase 연결 실패: {type(e).__name__}: {e}"
-    return LocalStore()
+            return LocalStore(), f"Firebase 연결 실패: {type(e).__name__}: {e}"
+    return LocalStore(), None
 
 
 def using_firestore():
@@ -362,7 +376,10 @@ def test_store_connection():
         return False, f"{type(e).__name__}: {text[:300]}{hint}"
 
 
-store = get_store()
+# 설정 확인은 화면을 열 때마다 새로 합니다 (설정 파일을 고치면 바로 반영되도록)
+_cred, _cred_err = firebase_credentials()
+store, _store_err = get_store(json.dumps(_cred, sort_keys=True) if _cred else "")
+st.session_state["store_error"] = _cred_err or _store_err
 if st.session_state.get("store_error"):
     st.warning("⚠️ Firebase에 연결하지 못해 서버 파일에 임시 저장 중입니다. 맨 아래 '💾 저장 위치'에서 원인을 확인하세요.")
 
@@ -424,10 +441,32 @@ TRANSCRIPT_ERROR_MESSAGES = {
 }
 
 
-def get_transcript(video_id, lang):
-    """노래 언어의 자막을 우선 찾습니다. 반환값: (자막 텍스트, 언어 코드, 오류 메시지)"""
+BLOCKED_ERRORS = {"RequestBlocked", "IpBlocked"}
+
+
+def proxy_settings():
+    """secrets에서 프록시 설정을 읽습니다.
+    ① Webshare(권장): WEBSHARE_PROXY_USERNAME, WEBSHARE_PROXY_PASSWORD, (선택) WEBSHARE_PROXY_COUNTRIES = "kr,vn,jp"
+    ② 그 밖의 프록시: PROXY_HTTP_URL, PROXY_HTTPS_URL
+    반환값: (프록시 설정 객체 또는 None, 설명 문구)"""
+    user, pw = read_secret("WEBSHARE_PROXY_USERNAME"), read_secret("WEBSHARE_PROXY_PASSWORD")
+    if user and pw:
+        from youtube_transcript_api.proxies import WebshareProxyConfig
+        countries = [c.strip().lower() for c in str(read_secret("WEBSHARE_PROXY_COUNTRIES") or "").split(",") if c.strip()]
+        cfg = WebshareProxyConfig(proxy_username=user, proxy_password=pw,
+                                  filter_ip_locations=countries or None)
+        return cfg, "Webshare 회전 프록시" + (f" ({', '.join(countries)})" if countries else "")
+    http_url, https_url = read_secret("PROXY_HTTP_URL"), read_secret("PROXY_HTTPS_URL")
+    if http_url or https_url:
+        from youtube_transcript_api.proxies import GenericProxyConfig
+        return GenericProxyConfig(http_url=http_url, https_url=https_url or http_url), "직접 지정한 프록시"
+    return None, ""
+
+
+def get_transcript(video_id, lang, proxy_config=None):
+    """노래 언어의 자막을 우선 찾습니다. 반환값: (자막 텍스트, 언어 코드, 오류 메시지, 오류 종류)"""
     try:
-        transcript_list = YouTubeTranscriptApi().list(video_id)
+        transcript_list = YouTubeTranscriptApi(proxy_config=proxy_config).list(video_id)
         try:
             transcript = transcript_list.find_transcript(LANGS[lang]["subs"])
         except Exception:
@@ -443,11 +482,34 @@ def get_transcript(video_id, lang):
             if text and not NOISE_LINE.match(text):
                 lines.append(text)
         if not lines:
-            return None, None, "자막은 있지만 가사 내용이 비어 있습니다."
-        return "\n".join(lines), transcript.language_code, None
+            return None, None, "자막은 있지만 가사 내용이 비어 있습니다.", "Empty"
+        return "\n".join(lines), transcript.language_code, None, None
     except Exception as e:
-        friendly = TRANSCRIPT_ERROR_MESSAGES.get(type(e).__name__)
-        return None, None, friendly or f"{type(e).__name__}: {e}"
+        kind = type(e).__name__
+        friendly = TRANSCRIPT_ERROR_MESSAGES.get(kind)
+        return None, None, friendly or f"{kind}: {str(e)[:300]}", kind
+
+
+PROXY_MODES = {
+    "auto": "막히면 프록시로 다시 시도 (권장)",
+    "always": "처음부터 프록시 사용",
+    "off": "프록시 사용 안 함",
+}
+
+
+def fetch_transcript(video_id, lang, mode):
+    """선택한 방식대로 자막을 가져옵니다. 반환값: (자막, 언어 코드, 오류 메시지, 사용한 경로 설명)"""
+    proxy_cfg, proxy_desc = proxy_settings()
+    if mode == "always" and proxy_cfg:
+        text, code, err, _ = get_transcript(video_id, lang, proxy_cfg)
+        return text, code, err, proxy_desc
+
+    text, code, err, kind = get_transcript(video_id, lang)
+    if text or mode == "off" or not proxy_cfg or kind not in BLOCKED_ERRORS:
+        return text, code, err, "직접 연결"
+    # 직접 연결이 막혔을 때만 프록시로 한 번 더 시도 (프록시 사용량 절약)
+    text, code, err2, _ = get_transcript(video_id, lang, proxy_cfg)
+    return text, code, (err2 if not text else None), f"직접 연결 차단 → {proxy_desc}"
 
 
 # ─────────────────────────────────────────────
@@ -935,6 +997,11 @@ if songs:
 else:
     st.caption(f"아직 분석한 {LANGS[lang]['ui']} 노래가 없습니다.")
 
+# 다른 기기(휴대폰·PC)에서 저장한 노래와 단어는 최대 5분 뒤에 보입니다. 바로 보려면 이 버튼을 누릅니다.
+if st.button("🔄 다른 기기에서 저장한 내용 불러오기", key="refresh_sync", width="stretch"):
+    refresh_cache()
+    st.rerun()
+
 # ③ 새 노래 분석
 def switch_to_manual(video_id):
     """자막을 못 가져온 영상의 링크·제목을 가사 붙여넣기 칸으로 옮깁니다. (버튼 콜백이라 위젯 값 변경 가능)"""
@@ -953,6 +1020,13 @@ with st.expander(f"➕ 새 {LANGS[lang]['ui']} 노래 분석하기", expanded=no
     if mode == "📺 유튜브 링크":
         youtube_url = st.text_input("유튜브 링크", placeholder="https://youtu.be/...", key="yt_url")
         st.caption("유튜브 앱에서 [공유] → [링크 복사] 후 붙여넣으세요.")
+        proxy_cfg_ready = proxy_settings()[0] is not None
+        if proxy_cfg_ready:
+            proxy_mode = st.radio("🌐 자막 가져오기 방식", list(PROXY_MODES.keys()),
+                                  format_func=lambda k: PROXY_MODES[k], key="proxy_mode")
+        else:
+            proxy_mode = "off"
+            st.caption("🌐 프록시가 설정되지 않아 직접 연결로만 자막을 가져옵니다. (설정 방법: 배포 가이드의 '선택: 프록시 설정')")
         video_id = extract_video_id(youtube_url) if youtube_url else None
         if video_id and store.load_song(video_id):
             reanalyze = st.checkbox("이미 분석한 노래입니다. 다시 분석하기 (비용 발생)")
@@ -968,8 +1042,9 @@ with st.expander(f"➕ 새 {LANGS[lang]['ui']} 노래 분석하기", expanded=no
                     open_saved_song(video_id)
                     st.rerun()
             else:
-                with st.spinner("1/2 유튜브 자막을 가져오는 중..."):
-                    transcript_text, lang_code, err_msg = get_transcript(video_id, lang)
+                with st.spinner("1/2 유튜브 자막을 가져오는 중... (프록시를 쓰면 시간이 조금 더 걸립니다)"):
+                    transcript_text, lang_code, err_msg, route = fetch_transcript(video_id, lang, proxy_mode)
+                st.caption(f"자막 경로: {route}")
                 if not transcript_text:
                     st.error("자막을 가져오지 못했습니다. 가사를 붙여넣으면 같은 영상을 들으면서 분석할 수 있습니다.")
                     st.caption(f"상세: {err_msg}")
@@ -1059,7 +1134,9 @@ with st.expander(f"💾 저장 위치: {store.name}"):
     if using_firestore():
         st.caption(f"Firebase 프로젝트: {store.db.project}")
     else:
-        st.caption("Firebase 설정이 없으면 서버 파일에 저장합니다. Streamlit Cloud에서는 앱이 다시 시작될 때 지워질 수 있으니 Firebase 설정을 권장합니다.")
+        if not st.session_state.get("store_error"):
+            st.warning("설정 파일에서 Firebase 키(FIREBASE_SERVICE_ACCOUNT)를 찾지 못해 서버 파일에 저장 중입니다. "
+                       "휴대폰과 연동하려면 설정 파일에 Streamlit Cloud의 Secrets 내용을 그대로 붙여넣으세요.")
     if st.button("🔌 Firebase 연결 시험", width="stretch"):
         ok, msg = test_store_connection()
         (st.success if ok else st.error)(msg)
